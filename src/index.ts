@@ -17,7 +17,8 @@ import { RemoteFileSystems } from './remote-file-systems.js'
 import { FileTransferManager } from './file-transfer-manager.js'
 import { EndpointSessionManager } from './endpoint-session-manager.js'
 import { GistSyncService, GistTokenVault } from './gist-sync.js'
-import type { NativeDirectoryController } from './native-directory.js'
+import { nativeDirectoryController } from './native-directory.js'
+import { getLocalSessionCwd } from './session-cwd.js'
 
 export const Config = ConfigSchema
 export type Config = SshConfig
@@ -62,8 +63,11 @@ export function apply(context: Context, config: SshConfig): void {
       if (webServer === undefined) throw new Error('dsh-ssh exposeWeb requires webServer')
       disposeApi = registerSshApi(webServer, resolved.apiPrefix, {
         store, credentials, gistSync, connector, dialer, files, transfers, fileSessions, forwards, terminals, aiTerminals, activityEvents,
-        sessionCwd: sessionId => runtime.agents.get(sessionId as SessionId)?.session.header.cwd,
-        nativeDirectoryController: () => runtime.get('sessionController') as NativeDirectoryController | undefined,
+        sessionCwd: sessionId => {
+          const session = runtime.agents.get(sessionId as SessionId)?.session
+          return session === undefined ? undefined : getLocalSessionCwd(runtime, session)
+        },
+        nativeDirectoryController: () => nativeDirectoryController(runtime),
       })
     }
     if (ctx.inject !== undefined) ctx.inject(['webServer'], mountApi)

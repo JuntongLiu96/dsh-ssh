@@ -9,24 +9,24 @@ import { SshStore } from './store.js'
 import { SessionFileDownloads } from './session-file-download.js'
 import { SessionFileUploads } from './session-file-upload.js'
 import { canTransferFiles, requiresFileApproval } from './file-access-policy.js'
+import { registerSessionTools } from './session-tool-registry.js'
+import { getLocalSessionCwd } from './session-cwd.js'
 
 const TRANSFER_TOOL_NAMES = new Set(['file_transfer_start', 'file_transfer_cancel', 'file_download_to_local', 'file_upload_from_local'])
 const output = { schema: { type: 'string' as const }, render: (_args: unknown, value: unknown) => [{ type: 'text' as const, text: String(value) }] }
 
 const DOWNLOAD_USAGE = 'Before calling file_download_to_local, determine that the task actually requires a saved local copy of this file. This tool saves remote bytes to disk; it is not a remote content-reading tool. Merely viewing, searching, or checking remote file contents is not a reason to download. If authorized remote access can satisfy that need without a local copy, do not download. Available transfer permission alone does not establish a need to download. Assess necessity before invoking the tool; this does not add a user-confirmation step or change existing approval policy.'
 
+function fileToolAllowed(injection: ReturnType<SshStore['injection']>, name: string): boolean {
+  return !!injection?.fileEndpointIds.length
+    && (!TRANSFER_TOOL_NAMES.has(name) || injection.fileEndpointIds.some(id => canTransferFiles(injection, id)))
+}
+
 export function registerFileTransferTools(ctx: Context, store: SshStore, files: RemoteFileSystems, transfers: FileTransferManager): () => void {
   const downloads = new SessionFileDownloads(files)
   const uploads = new SessionFileUploads(files)
-  const definitions = [endpointListTool(store, files), directoryListTool(store, files), transferStartTool(store, transfers), transferStatusTool(store, transfers), transferCancelTool(store, transfers), downloadTool(store, downloads), uploadTool(store, uploads)]
-  const disposers = definitions.map(definition => ctx.tools.register(definition, {
-    when: ({ agent, signal }) => {
-      signal.throwIfAborted()
-      const injection = store.injection(agent.session.id)
-      if (injection === undefined || injection.fileEndpointIds.length === 0) return false
-      return !TRANSFER_TOOL_NAMES.has(definition.name) || injection.fileEndpointIds.some(id => canTransferFiles(injection, id))
-    },
-  }))
+  const definitions = [endpointListTool(store, files), directoryListTool(store, files), transferStartTool(store, transfers), transferStatusTool(store, transfers), transferCancelTool(store, transfers), downloadTool(ctx, store, downloads), uploadTool(ctx, store, uploads)]
+  const registration = registerSessionTools(ctx, definitions, (agent, name) => fileToolAllowed(store.injection(agent.session.id), name))
   const disposeApproval = ctx.on('tools/pre-execute', async (exec, next) => {
     if (exec.name !== 'file_transfer_start' && exec.name !== 'file_download_to_local' && exec.name !== 'file_upload_from_local') return next()
     const injection = exec.agent === undefined ? undefined : store.injection(exec.agent.session.id)
@@ -36,11 +36,11 @@ export function registerFileTransferTools(ctx: Context, store: SshStore, files: 
     if (ids.length ? !ids.some(id => requiresFileApproval(injection, id)) : injection.requireFileApproval !== true) return next()
     return { kind: 'ask', reason: exec.name === 'file_download_to_local' ? 'Download an authorized remote file into the current DSH session directory.' : exec.name === 'file_upload_from_local' ? 'Upload a file from the current DSH session directory to an authorized remote endpoint.' : 'The conversation requested a remote file transfer between authorized endpoints.' }
   })
-  const disposeVisibility = installVisibility(ctx, store)
-  return () => { uploads.close(); downloads.close(); disposeVisibility(); disposeApproval(); for (const dispose of disposers.reverse()) dispose() }
+  const disposeVisibility = registration.modern ? () => {} : installVisibility(ctx, store)
+  return () => { uploads.close(); downloads.close(); disposeVisibility(); disposeApproval(); registration.dispose() }
 }
 
-function uploadTool(store: SshStore, uploads: SessionFileUploads): ToolDefinition {
+function uploadTool(ctx: Context, store: SshStore, uploads: SessionFileUploads): ToolDefinition {
   return tool('file_upload_from_local', 'Upload one regular file from the current DSH session directory to an authorized FTP/FTPS/SFTP directory. localPath must be relative to the session directory, not the browser computer. Requires file transfer permission; approval policy applies. Maximum 512 MiB, 5 minutes, no overwrite. Returns remotePath only after saving. Prefer this over shell/encoding/temporary servers.', {
     endpointId: { type: 'string', required: true },
     localPath: { type: 'string', required: true, description: 'Relative file path within the DSH session directory.' },
@@ -49,17 +49,17 @@ function uploadTool(store: SshStore, uploads: SessionFileUploads): ToolDefinitio
   }, async (raw, exec) => {
     const args = object(raw), endpointId = text(args.endpointId, 'endpointId', 110)
     const owner = requireEndpoint(store, exec, endpointId, true)
-    const sessionDirectory = owner.session.header.cwd
+    const sessionDirectory = getLocalSessionCwd(ctx, owner.session)
     if (!sessionDirectory) throw new Error('当前会话没有本地工作目录')
     const assertAllowed = (): void => {
       requireEndpoint(store, exec, endpointId, true)
-      if (owner.session.header.cwd !== sessionDirectory) throw new Error('会话目录已更新，请重试')
+      if (getLocalSessionCwd(ctx, owner.session) !== sessionDirectory) throw new Error('会话目录已更新，请重试')
     }
     return json(await uploads.upload({ endpointId, sessionDirectory, localPath: rawText(args.localPath, 'localPath', 4096), remoteDirectory: rawText(args.remoteDirectory, 'remoteDirectory', 4096), ...(args.remoteName === undefined ? {} : { remoteName: rawText(args.remoteName, 'remoteName', 255) }) }, exec.signal, assertAllowed))
   })
 }
 
-function downloadTool(store: SshStore, downloads: SessionFileDownloads): ToolDefinition {
+function downloadTool(ctx: Context, store: SshStore, downloads: SessionFileDownloads): ToolDefinition {
   return tool('file_download_to_local', `${DOWNLOAD_USAGE} Download one file from an authorized FTP, FTPS or SFTP endpoint into the current DSH session directory. Default: preserve the remote filename directly in that directory. Optional localPath is relative to the session directory; its parent must already exist. Never overwrite existing files. Returns the actual saved localPath only after completion. This is DSH-host local storage, NOT the browser Downloads folder. Requires file transfer permission/approval. Maximum 512 MiB per file, 5 minutes; cancellation/failure removes staging data. Directory download is not supported.`, {
     endpointId: { type: 'string', required: true, description: 'Exact authorized endpoint id from file_endpoint_list.' },
     remotePath: { type: 'string', required: true, description: 'Remote file path, not a directory.' },
@@ -67,11 +67,11 @@ function downloadTool(store: SshStore, downloads: SessionFileDownloads): ToolDef
   }, async (raw, exec) => {
     const args = object(raw), endpointId = text(args.endpointId, 'endpointId', 110)
     const owner = requireEndpoint(store, exec, endpointId, true)
-    const sessionDirectory = owner.session.header.cwd
+    const sessionDirectory = getLocalSessionCwd(ctx, owner.session)
     if (!sessionDirectory) throw new Error('当前会话没有本地工作目录，不能下载')
     const assertAllowed = (): void => {
       requireEndpoint(store, exec, endpointId, true)
-      if (owner.session.header.cwd !== sessionDirectory) throw new Error('会话目录已更新，请重新下载')
+      if (getLocalSessionCwd(ctx, owner.session) !== sessionDirectory) throw new Error('会话目录已更新，请重新下载')
     }
     return json(await downloads.download({ endpointId, remotePath: rawText(args.remotePath, 'remotePath', 4096), sessionDirectory,
       ...(args.localPath === undefined ? {} : { localPath: rawText(args.localPath, 'localPath', 4096) }) }, exec.signal, assertAllowed))
@@ -174,9 +174,7 @@ function installVisibility(ctx: Context, store: SshStore): () => void {
       const result = await next()
       const injection = store.injection(agent.session.id)
       const available = ['file_endpoint_list', 'file_directory_list', 'file_transfer_status', ...TRANSFER_TOOL_NAMES]
-        .filter(name => injection !== undefined && injection.fileEndpointIds.length > 0
-          && ctx.tools.executable(name, agent, context.toolSet) !== undefined
-          && (!TRANSFER_TOOL_NAMES.has(name) || injection.fileEndpointIds.some(id => canTransferFiles(injection, id))))
+        .filter(name => fileToolAllowed(injection, name) && ctx.tools.executable(name, agent, context.toolSet) !== undefined)
       applyVisibility(result, injection, available)
       return result
     }))

@@ -13,6 +13,7 @@ import { registerFileTransferTools } from './file-transfer-tools.js'
 import { RemoteFileSystems } from './remote-file-systems.js'
 import { FileTransferManager } from './file-transfer-manager.js'
 import { registerTemporaryAccess } from './temporary-access.js'
+import { registerSessionTools } from './session-tool-registry.js'
 
 const textOutput = {
   schema: { type: 'string' as const },
@@ -21,6 +22,13 @@ const textOutput = {
 
 const APPROVAL_TOOLS = new Set(['ssh_exec', 'ssh_terminal_open', 'ssh_terminal_send', 'ssh_terminal_signal', 'ssh_forward_start', 'ssh_forward_stop'])
 const TERMINAL_ONLY_TOOLS = new Set(['ssh_terminal_open', 'ssh_terminal_send', 'ssh_terminal_read', 'ssh_terminal_signal', 'ssh_terminal_close'])
+
+function sshToolAllowed(injection: ReturnType<SshStore['injection']>, name: string): boolean {
+  if (!injection?.profileIds.length) return false
+  if (name === 'ssh_exec') return injection.permission === 'exec'
+  if (TERMINAL_ONLY_TOOLS.has(name) || name === 'ssh_forward_start' || name === 'ssh_forward_stop') return injection.permission === 'terminal'
+  return true
+}
 
 export function registerSshTools(ctx: Context, store: SshStore, connector: SshConnector, forwards: ForwardManager, terminals: AiTerminalManager, files?: RemoteFileSystems, transfers?: FileTransferManager): () => void {
   const tools: ToolDefinition[] = [
@@ -36,17 +44,8 @@ export function registerSshTools(ctx: Context, store: SshStore, connector: SshCo
     forwardStartTool(store, forwards),
     forwardStopTool(store, forwards),
   ]
-  const disposers = tools.map(tool => ctx.tools.register(tool, {
-    when: ({ agent, signal }) => {
-      signal.throwIfAborted()
-      const injection = store.injection(agent.session.id)
-      if (injection === undefined || injection.profileIds.length === 0) return false
-      if (tool.name === 'ssh_exec') return injection.permission === 'exec'
-      if (TERMINAL_ONLY_TOOLS.has(tool.name) || tool.name === 'ssh_forward_start' || tool.name === 'ssh_forward_stop') return injection.permission === 'terminal'
-      return true
-    },
-  }))
-  disposers.push(registerTemporaryAccess(ctx, store, connector))
+  const registration = registerSessionTools(ctx, tools, (agent, name) => sshToolAllowed(store.injection(agent.session.id), name))
+  const disposeTemporaryAccess = registerTemporaryAccess(ctx, store, connector)
 
   const disposeApproval = ctx.on('tools/pre-execute', async (exec, next) => {
     if (!APPROVAL_TOOLS.has(exec.name)) return next()
@@ -56,13 +55,14 @@ export function registerSshTools(ctx: Context, store: SshStore, connector: SshCo
     if (injection?.requireCommandApproval !== true) return next()
     return { kind: 'ask', reason: `SSH access to an injected remote host was requested by ${exec.name}.` }
   })
-  const disposeVisibility = installModeToolVisibility(ctx, store)
+  const disposeVisibility = registration.modern ? () => {} : installModeToolVisibility(ctx, store)
   const disposeFileTools = files === undefined || transfers === undefined ? () => {} : registerFileTransferTools(ctx, store, files, transfers)
   return () => {
     disposeFileTools()
     disposeVisibility()
     disposeApproval()
-    for (const dispose of disposers.reverse()) dispose()
+    disposeTemporaryAccess()
+    registration.dispose()
   }
 }
 
@@ -257,12 +257,7 @@ function installModeToolVisibility(ctx: Context, store: SshStore): () => void {
       const result = await next()
       const injection = store.injection(agent.session.id)
       const available = ['ssh_list', 'ssh_set_cwd', 'ssh_exec', ...TERMINAL_ONLY_TOOLS, 'ssh_forward_list', 'ssh_forward_start', 'ssh_forward_stop']
-        .filter(name => {
-          if (injection === undefined || injection.profileIds.length === 0 || ctx.tools.executable(name, agent, context.toolSet) === undefined) return false
-          if (name === 'ssh_exec') return injection.permission === 'exec'
-          if (TERMINAL_ONLY_TOOLS.has(name) || name === 'ssh_forward_start' || name === 'ssh_forward_stop') return injection.permission === 'terminal'
-          return true
-        })
+        .filter(name => sshToolAllowed(injection, name) && ctx.tools.executable(name, agent, context.toolSet) !== undefined)
       applyModeToolVisibility(result, injection?.permission, available)
       return result
     })
